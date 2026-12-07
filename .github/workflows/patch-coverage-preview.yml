@@ -1,10 +1,7 @@
 name: Patch coverage preview (synthetic LCOV)
 
 on:
-  push:
-    branches: ['demo/patch-coverage-checks-61485']
-    paths: ['.github/workflows/patch-coverage-preview.yml']
-  workflow_dispatch:
+  workflow_call:
 
 permissions: {}
 
