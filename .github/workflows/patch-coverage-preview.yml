@@ -157,7 +157,7 @@ jobs:
                 const change = (delta < 0 ? '−' : '+') + (Math.abs(delta) / 100).toFixed(2) + '%';
                 description += ` · total ${(total / 100).toFixed(2)}% (${change})`;
               }
-              const label = `coverage/${contexts[suite]}`;
+            const label = `coverage/${contexts[suite]} [non-blocking]`;
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: head, context: label, description,
                 state: result.conclusion, target_url: url,
