@@ -1,0 +1,122 @@
+name: Patch coverage preview (synthetic LCOV)
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths: ['.github/workflows/patch-coverage-preview.yml']
+
+permissions: {}
+
+jobs:
+  patch:
+    name: Publish patch coverage checks
+    if: >-
+      github.repository == 'pnv1/ydb' &&
+      github.event.pull_request.head.repo.full_name == 'pnv1/ydb' &&
+      github.head_ref == 'demo/patch-coverage-checks-61485'
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Load the exact checker, publisher and threshold from upstream PR 61485
+        uses: actions/checkout@v5
+        with:
+          ref: b490ee9f32e22492e893f8ca841710cb7a0bd239
+          sparse-checkout: |
+            .github/scripts/codecov
+            .github/codecov.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Prepare synthetic inputs (no tests, build, Codecov or S3)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: python
+        run: |
+          import hashlib, json, os
+          from pathlib import Path
+          temp = Path(os.environ["RUNNER_TEMP"])
+          patch, uploads = temp / "codecov-patch", temp / "codecov-uploads"
+          patch.mkdir()
+          uploads.mkdir()
+          run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+          files = {}
+          examples = {
+              "cli": ("ydb/apps/ydb/preview.cpp", [1, 1, 1, 0]),
+              "cpp_sdk": ("ydb/public/sdk/cpp/preview.cpp", [1, 1, 1, 1]),
+          }
+          for suite, (source, hits) in examples.items():
+              files[source] = [[1, len(hits)]]
+              rows = [f"SF:{source}", *(f"DA:{i},{n}" for i, n in enumerate(hits, 1)),
+                      f"LF:{len(hits)}", f"LH:{sum(hits)}", "end_of_record"]
+              data = ("\n".join(rows) + "\n").encode()
+              (uploads / f"codecov-upload-{suite}.lcov").write_bytes(data)
+              receipt = dict(version=2, head_sha=os.environ["HEAD"], flag=suite,
+                             run_id=run, run_attempt=attempt, upload_name=f"{suite}-{run}-{attempt}",
+                             source_root="/synthetic", report_sha256=hashlib.sha256(data).hexdigest())
+              (uploads / f"codecov-upload-{suite}.json").write_text(json.dumps(receipt))
+          (patch / "codecov-patch.json").write_text(json.dumps(dict(
+              version=1, base_sha=os.environ["BASE"], head_sha=os.environ["HEAD"], files=files)))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("**Preview only:** The patch and LCOV inputs below are synthetic. "
+                    "No tests ran and no reports were uploaded.", file=summary)
+
+      - name: Check every affected component
+        id: measure
+        env:
+          MATRIX: '["cli","cpp_sdk"]'
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Read the same policy as Codecov from this workflow's trusted tree.
+          # Ruby/Psych is already available on this GitHub-hosted runner.
+          ruby -rjson -ryaml -e \
+            'puts JSON.generate(YAML.safe_load(File.read(ARGV.fetch(0)), aliases: true))' \
+            .github/codecov.yml > "$RUNNER_TEMP/codecov-policy.json"
+          # The trusted LCOV and PR diff are sufficient for the verdict.
+          # Never wait for Codecov processing, notification statuses or main.
+          mapfile -t suites < <(python3 -c 'import json,os; print("\n".join(json.loads(os.environ["MATRIX"])))')
+          if [ "${#suites[@]}" -eq 0 ]; then
+            echo "Expected at least one coverage component" >&2
+            exit 1
+          fi
+          # Keep trusted verdicts separate from the downloaded artifacts.
+          result_dir=$(mktemp -d "$RUNNER_TEMP/patch-results.XXXXXX")
+          echo "result_dir=$result_dir" >> "$GITHUB_OUTPUT"
+          failed=0
+          for suite in "${suites[@]}"; do
+            case "$suite" in
+              cpp_sdk|cli|cli_workload) ;;
+              *) echo "Unexpected coverage component: $suite" >&2; exit 1 ;;
+            esac
+            if ! python3 .github/scripts/codecov/check_patch_coverage.py check \
+              --base-sha "$PR_BASE_SHA" --head-sha "$PR_HEAD_SHA" \
+              --flag "$suite" --run-id "$GITHUB_RUN_ID" \
+              --upload-receipt "$RUNNER_TEMP/codecov-uploads/codecov-upload-${suite}.json" \
+              --coverage-report "$RUNNER_TEMP/codecov-uploads/codecov-upload-${suite}.lcov" \
+              --changed-lines-file "$RUNNER_TEMP/codecov-patch/codecov-patch.json" \
+              --policy-file "$RUNNER_TEMP/codecov-policy.json" \
+              --check-result "$result_dir/${suite}.json"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Publish results on the measured PR commit
+        if: ${{ !cancelled() && steps.measure.outputs.result_dir != '' }}
+        uses: actions/github-script@v8
+        env:
+          MATRIX: '["cli","cpp_sdk"]'
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RESULT_DIR: ${{ steps.measure.outputs.result_dir }}
+        with:
+          script: |
+            const publish = require('./.github/scripts/codecov/publish_patch_checks.js');
+            await publish({github, context, core, suites: JSON.parse(process.env.MATRIX),
+              head: process.env.PR_HEAD_SHA, resultDir: process.env.RESULT_DIR});
