@@ -2,6 +2,10 @@ name: Patch coverage preview (synthetic LCOV)
 
 on:
   workflow_call:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+    paths: ['.github/workflows/patch-coverage-preview.yml']
 
 permissions: {}
 
@@ -10,7 +14,10 @@ jobs:
     name: Publish patch coverage checks
     if: >-
       github.repository == 'pnv1/ydb' &&
-      github.ref == 'refs/heads/demo/patch-coverage-checks-61485'
+      ((github.event_name == 'pull_request' && github.event.pull_request.number == 18 &&
+        github.event.pull_request.head.repo.full_name == 'pnv1/ydb' &&
+        github.head_ref == 'demo/patch-coverage-checks-61485') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/demo/patch-coverage-checks-61485'))
     permissions:
       contents: read
       pull-requests: read
@@ -26,9 +33,10 @@ jobs:
             const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: 18 });
             if (pr.state !== 'open' || pr.base.ref !== 'main' ||
                 pr.base.repo.full_name !== 'pnv1/ydb' || pr.head.repo.full_name !== 'pnv1/ydb' ||
-                pr.head.ref !== 'demo/patch-coverage-checks-61485' || pr.head.sha !== context.sha)
+                pr.head.ref !== 'demo/patch-coverage-checks-61485' || pr.head.sha !== (context.payload.pull_request?.head.sha || context.sha))
               throw new Error('The preview no longer matches the open fork PR');
             core.setOutput('base', pr.base.sha);
+            core.setOutput('head', pr.head.sha);
       - name: Load the exact checker, publisher and threshold from upstream PR 61485
         uses: actions/checkout@v5
         with:
@@ -42,7 +50,7 @@ jobs:
       - name: Prepare synthetic inputs (no tests, build, Codecov or S3)
         env:
           BASE: ${{ steps.pr.outputs.base }}
-          HEAD: ${{ github.sha }}
+          HEAD: ${{ steps.pr.outputs.head }}
         shell: python
         run: |
           import hashlib, json, os
@@ -78,7 +86,7 @@ jobs:
         env:
           MATRIX: '["cli","cpp_sdk"]'
           PR_BASE_SHA: ${{ steps.pr.outputs.base }}
-          PR_HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ steps.pr.outputs.head }}
         run: |
           set -euo pipefail
           # Read the same policy as Codecov from this workflow's trusted tree.
@@ -120,13 +128,12 @@ jobs:
         uses: actions/github-script@v8
         env:
           MATRIX: '["cli","cpp_sdk"]'
-          PR_HEAD_SHA: ${{ github.sha }}
+          PR_HEAD_SHA: ${{ steps.pr.outputs.head }}
           RESULT_DIR: ${{ steps.measure.outputs.result_dir }}
         with:
           script: |
             const publish = require('./.github/scripts/codecov/publish_patch_checks.js');
-            // A push has no pull_request object. Populate the two fields used by the
-            // unmodified publisher; it re-reads the live PR and checks its head and base.
-            context.payload.pull_request = { number: 18, head: { sha: context.sha } };
+            // Only a manual dispatch needs a PR context adapter.
+            context.payload.pull_request ??= { number: 18, head: { sha: context.sha } };
             await publish({github, context, core, suites: JSON.parse(process.env.MATRIX),
               head: process.env.PR_HEAD_SHA, resultDir: process.env.RESULT_DIR});
