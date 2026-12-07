@@ -53,3 +53,4 @@ jobs:
           PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || '' }}
         run: |
           python3 ./.github/scripts/add_run_tests_table.py
+
