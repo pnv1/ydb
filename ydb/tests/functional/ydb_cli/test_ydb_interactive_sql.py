@@ -899,6 +899,21 @@ class TestInteractiveHighlightAndCompletion(BaseSqlInteractiveTest):
         finally:
             self._discard_and_exit(child)
 
+    def test_tab_completes_column_of_aliased_table(self):
+        table = f"{self.root_dir}/{self.tmp_path.name}_shipments"
+        self.driver.table_client.session().create().execute_scheme(
+            f"CREATE TABLE `{table}` (id Uint64, delivery_address Utf8, PRIMARY KEY (id));"
+        )
+        child = self.spawn_interactive()
+        try:
+            child.expect("Welcome to YDB CLI", timeout=15)
+            self._wait_for_prompt(child)
+            child.send(f"SELECT * FROM `{table}` AS s WHERE s.deliv")
+            child.send("\t")
+            child.expect("delivery_address", timeout=self.COMPLETION_TIMEOUT)
+        finally:
+            self._discard_and_exit(child)
+
 
 # =============================================================================
 # Interactive transactions (BEGIN / COMMIT / ROLLBACK)

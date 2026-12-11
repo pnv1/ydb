@@ -30,7 +30,8 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
         for (const auto& [name, value] : estimatedResult) {
             auto it = values.find(name);
             UNIT_ASSERT_UNEQUAL(it, values.end());
-            AssertValuesEqual(value, it->second);
+            UNIT_ASSERT_VALUES_EQUAL(FormatType(it->second.GetType()), FormatType(value.GetType()));
+            AssertValuesEqual(it->second, value);
         }
     }
 
@@ -142,6 +143,25 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
     }
 
     Y_UNIT_TEST(DateTypesTestBuildList) {
+        // A pre-epoch record uses signed counts, while the next record uses ISO timestamps.
+        CommonTestBuildList("day,started,finished,elapsed", {
+            "-1,-2,-500000,1500000",
+            "1970-01-02,1970-01-02T00:00:01Z,1970-01-02T00:00:01.250000Z,250000",
+        }, TValueBuilder().BeginList()
+            .AddListItem().BeginStruct()
+                .AddMember("day").Date32(std::chrono::sys_time<TWideDays>(TWideDays(-1)))
+                .AddMember("started").Datetime64(std::chrono::sys_time<TWideSeconds>(TWideSeconds(-2)))
+                .AddMember("finished").Timestamp64(std::chrono::sys_time<TWideMicroseconds>(TWideMicroseconds(-500000)))
+                .AddMember("elapsed").Interval64(TWideMicroseconds(1500000))
+            .EndStruct()
+            .AddListItem().BeginStruct()
+                .AddMember("day").Date32(std::chrono::sys_time<TWideDays>(TWideDays(1)))
+                .AddMember("started").Datetime64(std::chrono::sys_time<TWideSeconds>(TWideSeconds(86401)))
+                .AddMember("finished").Timestamp64(std::chrono::sys_time<TWideMicroseconds>(TWideMicroseconds(86401250000)))
+                .AddMember("elapsed").Interval64(TWideMicroseconds(250000))
+            .EndStruct()
+        .EndList().Build());
+
         CommonTestBuildList(
             "dateIso8601,dateTimeIso8601,timestampIso8601,date,datetime,timestamp,interval,tzDate,tzDatetime,tzTimestamp",
             {
@@ -280,6 +300,20 @@ Y_UNIT_TEST_SUITE(YdbCliCsvParserTests) {
     }
 
     Y_UNIT_TEST(MultipleFields) {
+        // A nullable tagged amount must retain its currency and precision even when missing.
+        const auto amount = TTypeBuilder().BeginTagged("USD").Decimal(TDecimalType(12, 2)).EndTagged().Build();
+        CommonTestParams("order,amount,metadata", R"(A-17,,"{""paid"":false}")", {
+            {"$order", TValueBuilder().Utf8("A-17").Build()},
+            {"$amount", TValueBuilder().EmptyOptional(amount).Build()},
+            {"$metadata", TValueBuilder().JsonDocument(R"({"paid":false})").Build()},
+        });
+        CommonTestParams("order,amount,metadata", R"(A-18,12.50,"{""paid"":true}")", {
+            {"$order", TValueBuilder().Utf8("A-18").Build()},
+            {"$amount", TValueBuilder().BeginOptional().BeginTagged("USD")
+                .Decimal(TDecimalValue("12.50", 12, 2)).EndTagged().EndOptional().Build()},
+            {"$metadata", TValueBuilder().JsonDocument(R"({"paid":true})").Build()},
+        });
+
         CommonTestParams("a,b,c,d", "строка,187.201,false,\"\"", {
             {"$a", TValueBuilder().Utf8("строка").Build()},
             {"$b", TValueBuilder().OptionalDouble(187.201).Build()},

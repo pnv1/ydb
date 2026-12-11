@@ -218,11 +218,13 @@ class TestImpex(BaseCliTestWithDatabase):
             with path.open("w") as f:
                 f.writelines(data)
 
-    def run_import(self, ftype, data, additional_args=[], add_bom=False, threads=2):
+    def run_import(self, ftype, data, additional_args=[], add_bom=False, threads=2, verbose=False):
         path = self.tmp_path / "tempinput.{}".format(ftype)
         self.write_data_to_tmp_file(path, add_bom, data)
         thread_args = ["--threads", str(threads)] if threads is not None else []
-        self.execute_ydb_cli_command(["import", "file", ftype, "-p", self.table_path, "-i", str(path)] + self.get_header_flag(ftype) + thread_args + additional_args)
+        args = ["-v"] if verbose else []
+        args += ["import", "file", ftype, "-p", self.table_path, "-i", str(path)]
+        return self.execute_ydb_cli_command(args + self.get_header_flag(ftype) + thread_args + additional_args)
 
     def run_import_from_stdin(self, ftype, data, additional_args=[], add_bom=False, env=None):
         path = self.tmp_path / "tempinput.{}".format(ftype)
@@ -344,17 +346,21 @@ class TestImpex(BaseCliTestWithDatabase):
     @pytest.mark.parametrize("ftype,additional_args", ONLY_CSV_TSV_PARAMS)
     def test_multiple_files_and_columns_opt(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.write_array_to_files(DATA_ARRAY_BAD_HEADER[ftype], ftype)
+        # Each part has its own source column names and a second row with types.
+        types = "Uint32,Uint64,Utf8\n" if ftype == "csv" else "Uint32\tUint64\tUtf8\n"
+        parts = [data.replace("\n", "\n" + types, 1) for data in DATA_ARRAY_BAD_HEADER[ftype]]
+        self.write_array_to_files(parts, ftype)
         # Override the source headers with a mapping copied from a CRLF file.
         column_names = self.get_header(ftype).rstrip("\n") + "\r\n"
-        self.run_import_multiple_files(ftype, len(DATA_ARRAY_BAD_HEADER[ftype]), ["--columns", column_names] + additional_args)
+        self.run_import_multiple_files(ftype, len(parts), ["--columns", column_names, "--skip-rows", "1"] + additional_args)
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
     def test_big_dataset(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
         self.gen_dataset(DATASET_SIZE, FILES_COUNT, ftype)
-        self.run_import_multiple_files(ftype, FILES_COUNT, additional_args)
+        # Keep each input larger than a batch so the row count checks batch boundaries.
+        self.run_import_multiple_files(ftype, FILES_COUNT, additional_args + ["--batch-bytes", "524288"])
         return self.validate_gen_data()
 
     def test_parquet_import_in_terminal(self, tmp_path, request, table_type):
@@ -566,7 +572,12 @@ class TestImpex(BaseCliTestWithDatabase):
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
     def test_import_file_with_bom(self, tmp_path, request, table_type, ftype, additional_args):
         self.init_test(tmp_path, table_type, request.node.name)
-        self.run_import(ftype, DATA[ftype], additional_args, True)
+        if table_type == "column" and ftype == "csv" and not additional_args:
+            # Arrow must receive a clean CSV header for every batch, including the first one with a BOM.
+            additional_args = ["--send-format", "arrow", "--batch-bytes", "1"]
+        result = self.run_import(ftype, DATA[ftype], additional_args, add_bom=True, verbose=ftype != "json")
+        if ftype != "json":
+            assert "BOM detected and skipped" in result.stderr
         return self.run_export(ftype)
 
     @pytest.mark.parametrize("ftype,additional_args", ALL_PARAMS)
@@ -581,13 +592,16 @@ class TestImpex(BaseCliTestWithDatabase):
         Tests import of 5 rows with minimal values for threads, max-in-flight, and batch-bytes.
         """
         self.init_test(tmp_path, table_type, request.node.name)
-        # Use only the header and first 5 rows from DATA[ftype]
-        data_lines = DATA[ftype].splitlines(keepends=True)
-        data = ''.join(data_lines[:6])
-        args = ["--max-in-flight", "1", "--batch-bytes", "1"]
+        # Headerless input follows the destination schema. Each row starts a new batch.
+        path = tmp_path / "rows.csv"
+        path.write_text(DATA[ftype].split("\n", 1)[1])
+        args = [
+            "import", "file", ftype, "-p", self.table_path, "--threads", "1",
+            "--max-in-flight", "1", "--batch-bytes", "1", str(path),
+        ]
         if table_type == "column":
             args += ["--send-format", "arrow"]
-        self.run_import(ftype, data, additional_args=args, threads=1)
+        self.execute_ydb_cli_command(args)
         return self.run_export(ftype)
 
     def test_import_resumes_after_missing_file(self, tmp_path, request, table_type):
@@ -619,6 +633,31 @@ class TestImpex(BaseCliTestWithDatabase):
             {"key": 1, "id": 1111, "value": "corrected"},
             {"key": 2, "id": 2222, "value": "delayed"},
         ]
+        assert not list((cli_home / ".config" / "ydb" / "import_progress").iterdir())
+
+    def test_import_resumes_after_csv_conversion_error(self, tmp_path, request, table_type):
+        self.init_test(tmp_path, table_type, request.node.name)
+        path = tmp_path / "orders.csv"
+        path.write_text("1,1111,N/A\n2,N/A,delayed\n")
+        cli_home = tmp_path / "home"
+        cli_home.mkdir()
+        env = dict(os.environ, HOME=str(cli_home))
+        args = [
+            "import", "file", "csv", "-p", self.table_path, "--columns", "key,id,value",
+            "--threads", "1", "--max-in-flight", "1", "--batch-bytes", "1", str(path),
+        ]
+        result = self.execute_ydb_cli_command(args, env=env, check_exit_code=False)
+        assert result.exit_code == 1, result.stderr
+        assert f"in column `id` in file `{path}`" in result.stderr
+        assert 'received: "N/A"' in result.stderr
+        confirmed = {"key": 1, "id": 1111, "value": "N/A"}
+        assert self._read_imported_rows() == [confirmed]
+
+        # Retry with the missing-value marker. Replaying the confirmed batch
+        # would also turn its literal text "N/A" into NULL.
+        result = self.execute_ydb_cli_command(args + ["--null-value", "N/A"], env=env)
+        assert "Continuing from line 1" in result.stderr
+        assert self._read_imported_rows() == [confirmed, {"key": 2, "id": None, "value": "delayed"}]
         assert not list((cli_home / ".config" / "ydb" / "import_progress").iterdir())
 
     def _read_imported_rows(self):

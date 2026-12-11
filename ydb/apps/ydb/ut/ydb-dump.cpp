@@ -280,7 +280,10 @@ Y_UNIT_TEST(RestoreRateLimiterHierarchy) {
     const TString source = GetYdbDatabase() + "/quota_source";
     const TString target = GetYdbDatabase() + "/quota_restored";
     RunYdb({"scheme", "mkdir", source}, {});
-    const auto node = coordination.CreateNode(source + "/limits").GetValueSync();
+    const auto node = coordination.CreateNode(source + "/limits", NYdb::NCoordination::TCreateNodeSettings()
+        .SessionGracePeriod(TDuration::Seconds(15))
+        .SelfCheckPeriod(TDuration::Seconds(2))
+        .RateLimiterCountersMode(NYdb::NCoordination::ERateLimiterCountersMode::DETAILED)).GetValueSync();
     UNIT_ASSERT_C(node.IsSuccess(), node.GetIssues().ToString());
 
     const std::pair<std::string, double> quotas[] = {{"checkout", 200}, {"checkout/refunds", 15}};
@@ -293,11 +296,21 @@ Y_UNIT_TEST(RestoreRateLimiterHierarchy) {
     const auto backup = GetOutputPath() / "quotas";
     RunYdb({"tools", "dump", "--path", source, "--output", backup.GetPath()}, {});
     RunYdb({"tools", "restore", "--path", target, "--input", backup.GetPath()}, {});
+    RunYdb({"tools", "restore", "--path", target, "--input", backup.GetPath(), "--dry-run"}, {});
+    const auto description = RunYdb({"scheme", "describe", target + "/limits"}, {});
+    UNIT_ASSERT_STRING_CONTAINS(description, "SessionGracePeriod: 15.000000s");
+    UNIT_ASSERT_STRING_CONTAINS(description, "SelfCheckPeriod: 2.000000s");
+    UNIT_ASSERT_STRING_CONTAINS(description, "RatelimiterCountersMode: DETAILED");
     for (const auto& [resource, rate] : quotas) {
         const auto restored = limiter.DescribeResource(target + "/limits", resource).GetValueSync();
         UNIT_ASSERT_C(restored.IsSuccess(), restored.GetIssues().ToString());
         UNIT_ASSERT_VALUES_EQUAL(restored.GetHierarchicalDrrProps().GetMaxUnitsPerSecond().value(), rate);
     }
+
+    RunYdb({"scheme", "rmdir", "--recursive", "--force", target}, {});
+    const auto removed = coordination.DescribeNode(target + "/limits").GetValueSync();
+    UNIT_ASSERT_VALUES_EQUAL(removed.GetStatus(), NYdb::EStatus::SCHEME_ERROR);
+    UNIT_ASSERT_C(coordination.DescribeNode(source + "/limits").GetValueSync().IsSuccess(), source);
 }
 
 }

@@ -139,40 +139,28 @@ class TestExecuteSqlWithParams(BaseTestSqlWithDatabase):
         assert diagnostics["stats"]
         assert read_value() == [b"updated"]
 
+    def test_result_sets_with_progress(self):
+        script = f"""
+            DECLARE $key AS Uint32;
+            SELECT value FROM `{self.table_path}` WHERE key = $key;
+            SELECT id FROM `{self.table_path}` WHERE key = $key + 1u;
+            SELECT key FROM `{self.table_path}` WHERE key > $key ORDER BY key DESC LIMIT 1;
+        """
+        args = [
+            "sql", "--syntax", "yql", "--script", script, "--param", "$key=3",
+            "--format", "json-unicode-array", "--progress", "tty",
+        ]
+        rejected = self.execute_ydb_cli_command(args, check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "statistics collection mode" in rejected.stderr
 
-class TestExecuteSqlWithFormats(BaseTestSqlWithDatabase):
-    @classmethod
-    def setup_class(cls):
-        BaseTestSqlWithDatabase.setup_class.__func__(cls)
-        cls.session = cls.driver.table_client.session().create()
-
-    @pytest.fixture(autouse=True, scope='function')
-    def init_test(self, tmp_path):
-        self.tmp_path = tmp_path
-        self.table_path = self.root_dir + "/" + self.tmp_path.name
-        create_table_with_data(self.session, self.table_path)
-
-    def execute_sql(self, format):
-        script = "SELECT * FROM `{path}` WHERE key < 4;" \
-            "SELECT id FROM `{path}` WHERE key = 4;" \
-            "SELECT value FROM `{path}` WHERE key > 5".format(path=self.table_path)
-        output = self.execute_ydb_cli_command_with_db(["sql", "-s", script, "--format", format])
-        return self.canonical_result(output, self.tmp_path)
-
-    def execute_sql_pretty(self):
-        return self.yql_script('pretty')
-
-    def execute_sql_json_base64(self):
-        return self.yql_script('json-base64')
-
-    def execute_sql_json_base64_array(self):
-        return self.yql_script('json-base64-array')
-
-    def execute_sql_json_unicode(self):
-        return self.yql_script('json-unicode')
-
-    def execute_sql_json_unicode_array(self):
-        return self.yql_script('json-unicode-array')
+        output = self.execute_ydb_cli_command_with_db(args + ["--stats", "basic"])
+        rows, stats = output.split("Statistics:", maxsplit=1)
+        # Each result set must remain a separate JSON array, including the empty middle one.
+        assert [json.loads(line) for line in rows.splitlines() if line] == [
+            [{"value": "three"}], [], [{"key": 7}],
+        ]
+        assert self.table_path in stats
 
 
 class TestExecuteSqlWithParamsFromJson(BaseTestSqlWithDatabase):

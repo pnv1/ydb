@@ -3,6 +3,7 @@
 from ydb.tests.functional.ydb_cli.ydb_cli_helpers import BaseCliTestWithDatabase
 from ydb.tests.oss.ydb_sdk_import import ydb
 
+import json
 import os
 import logging
 import pytest
@@ -67,7 +68,14 @@ class TestExecuteScriptWithParams(BaseTestScriptingServiceWithDatabase):
 
     def test_uint32(self):
         script = "DECLARE $par1 AS Uint32; SELECT * FROM `{}` WHERE key = $par1;".format(self.table_path)
-        output = self.execute_ydb_cli_command_with_db(["scripting", "yql", "-s", script, "--param", "$par1=1"])
+        command = ["scripting", "yql", "-s", script]
+        preview = self.execute_ydb_cli_command_with_db(command + ["--explain", "--format", "json-unicode"])
+        plan = json.loads(preview)
+        assert plan["meta"]["type"] == "script"
+        assert len(plan["queries"]) == 1
+        assert self.table_path in json.dumps(plan["queries"][0])
+
+        output = self.execute_ydb_cli_command_with_db(command + ["--param", "$par1=1"])
         return self.canonical_result(output, self.tmp_path)
 
     def test_uint64_and_string(self):
@@ -268,9 +276,13 @@ class TestExecuteScriptWithParamsFromJson(BaseTestScriptingServiceWithDatabase):
         script = "DECLARE $a AS Uint64; " \
                  "SELECT $a AS a; "
         self.write_data(script, str(self.tmp_path / "script.yql"))
-        output = self.execute_ydb_cli_command_with_db(
-            command + ["-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
-        )
+        args = command + ["-f", str(self.tmp_path / "script.yql"), "--param", "$a=3"]
+        rejected = self.execute_ydb_cli_command(args + ["-s", "SELECT 0;"], check_exit_code=False)
+        assert rejected.exit_code != 0
+        assert "mutually exclusive" in rejected.stderr
+        assert "--script" in rejected.stderr and "--file" in rejected.stderr
+
+        output = self.execute_ydb_cli_command_with_db(args)
         return self.canonical_result(output, self.tmp_path)
 
     def test_uint32(self):

@@ -909,11 +909,12 @@ Y_UNIT_TEST_SUITE(TYqlParamParserTest) {
         NJson::TJsonValue jsonValue;
         UNIT_ASSERT(NJson::ReadJsonTree(jsonContent, &jsonValue));
 
-        for (const auto& [typeName, typeInfo] : jsonValue.GetMap()) {
-            if (typeName == "Generic" || typeName == "Unit" || typeName == "Void" ||
-                typeName == "EmptyList" || typeName == "EmptyDict" || typeName == "Null" ||
-                typeName == "TzDate32" || typeName == "TzDatetime64" || typeName == "TzTimestamp64" ||
-                typeInfo.GetMap().at("kind").GetString() == "Pg") {
+        size_t checked = 0;
+        for (const auto& entry : jsonValue.GetArraySafe()) {
+            const auto& typeInfo = entry.GetMapSafe();
+            const auto& typeName = typeInfo.at("name").GetStringSafe();
+            if (typeInfo.at("kind").GetStringSafe() != "Data" ||
+                typeName == "TzDate32" || typeName == "TzDatetime64" || typeName == "TzTimestamp64") {
                 continue;
             }
 
@@ -922,7 +923,9 @@ Y_UNIT_TEST_SUITE(TYqlParamParserTest) {
             auto types = TYqlParamParser::GetParamTypes(query);
             UNIT_ASSERT_C(types.has_value(), "Unknown type: " << typeName);
             UNIT_ASSERT_VALUES_EQUAL(types->size(), 1);
-            UNIT_ASSERT(types->contains("$param"));
+            UNIT_ASSERT_VALUES_EQUAL(FormatType(types->at("$param")), typeName);
+            ++checked;
         }
+        UNIT_ASSERT_C(checked > 0, "No primitive types found in types.json");
     }
 }

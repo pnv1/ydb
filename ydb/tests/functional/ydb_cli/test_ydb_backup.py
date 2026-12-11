@@ -5,6 +5,7 @@ from ydb.tests.library.harness.kikimr_config import KikimrConfigGenerator
 from ydb.tests.library.harness.kikimr_runner import KiKiMR
 from ydb.tests.oss.ydb_sdk_import import ydb
 
+from email.utils import parsedate_to_datetime
 from hamcrest import assert_that, is_, contains_inanyorder, has_items, equal_to
 import enum
 import json
@@ -949,6 +950,14 @@ class TestTopicBackupRestore(BaseTestBackupInFiles):
         assert are_topic_descriptions_equivalent(self.driver, src_topic, dst_topic)
         assert are_topic_descriptions_equivalent(self.driver, src_feed, dst_feed)
 
+        restored_consumer = self.execute_ydb_cli_command([
+            "scheme", "describe", f"{dst_topic}/{shared_consumer}",
+        ]).stdout
+        read_from, = [
+            line.removeprefix("Read from: ") for line in restored_consumer.splitlines() if line.startswith("Read from: ")
+        ]
+        assert parsedate_to_datetime(read_from).timestamp() == 1000000000
+
         worker = self.execute_ydb_cli_command([
             "topic", "consumer", "describe", dst_feed, "--consumer", "order_worker", "--format", "proto-json-base64",
         ])
@@ -1121,12 +1130,66 @@ class TestIncompleteBackup(BaseTestBackupInFiles):
         assert f"Invalid data: {invalid_record_location}" in result.stderr, result.stderr
         assert self.scheme_listdir("/Root") == ["folder"]
 
+        # A complete record with an invalid key must also identify the offending line.
+        with open(data_file, "wb") as data:
+            data.write(contents.rstrip(b"\n") + b"\ninvalid,invalid,invalid,invalid\n")
         result = self.execute_ydb_cli_command(restore + ["--save-partial-result"], check_exit_code=False)
         assert result.exit_code != 0
-        assert f"Invalid data: {invalid_record_location}" in result.stderr, result.stderr
+        assert invalid_record_location in result.stderr and "invalid" in result.stderr, result.stderr
         assert self.scheme_listdir("/Root/restored") == ["table"]
         assert are_tables_descriptions_the_same(session, "/Root/folder/table", "/Root/restored/table")
         assert self.scheme_listdir("/Root/folder") == ["table"]
+
+        # A corrupt non-key value passes local key parsing, but the server rejects the batch.
+        with open(data_file, "wb") as data:
+            data.write(contents.replace(b",6,", b",bad-number,"))
+        result = self.execute_ydb_cli_command(restore + ["--replace", "--save-partial-result"], check_exit_code=False)
+        assert result.exit_code != 0
+        assert "bad-number" in result.stderr, result.stderr
+        assert f"{data_file}:1-{len(contents.splitlines())}" in result.stderr, result.stderr
+        assert not any(part.rows for part in session.read_table("/Root/restored/table"))
+
+
+class TestMixedStorageBackupRestore(BaseTestBackupInFiles):
+    def test_import_data_restores_event_log_and_daily_totals(self, tmp_path):
+        source, target = "/Root/metrics", "/Root/recovered"
+        self.driver.scheme_client.make_directory(source)
+        with ydb.QuerySessionPool(self.driver, size=1) as pool:
+            pool.execute_with_retries(f"""
+                CREATE TABLE `{source}/events` (
+                    tenant Utf8, recorded_at Timestamp, delta Int64, seq Int32,
+                    PRIMARY KEY (tenant, recorded_at, seq)
+                ) WITH (PARTITION_AT_KEYS = (("west"u)));
+            """)
+            pool.execute_with_retries(f"""
+                CREATE TABLE `{source}/daily` (
+                    day Date NOT NULL, total Int64, PRIMARY KEY (day)
+                ) PARTITION BY HASH(day) WITH (STORE = COLUMN);
+            """)
+            pool.execute_with_retries(f"""
+                UPSERT INTO `{source}/events` (tenant, recorded_at, seq, delta) VALUES
+                    ("east,1"u, Timestamp("2025-01-01T10:00:00Z"), 1, 10),
+                    ("east,1"u, Timestamp("2025-01-01T10:00:00Z"), 2, -3),
+                    ("west"u, Timestamp("2025-01-01T10:00:00Z"), NULL, 5);
+            """)
+            pool.execute_with_retries(f"""
+                UPSERT INTO `{source}/daily` (day, total) VALUES (Date("2025-01-01"), 12);
+            """)
+
+            backup = str(tmp_path / "metrics")
+            self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup, "--avoid-copy"])
+            result = self.execute_ydb_cli_command([
+                "--verbose", "tools", "restore", "--input", backup, "--path", target, "--import-data",
+            ])
+            assert f"{target}/daily" in result.stderr and "falling back to BulkUpsert" in result.stderr, result.stderr
+
+            def read_rows(path, table, order):
+                result, = pool.execute_with_retries(f"SELECT * FROM `{path}/{table}` ORDER BY {order};")
+                return result.rows
+
+            for table, order in (("events", "tenant, recorded_at, seq"), ("daily", "day")):
+                expected = read_rows(source, table, order)
+                assert expected and read_rows(target, table, order) == expected
 
 
 class TestAlterBackupRestore(BaseTestBackupInFiles):
@@ -1212,6 +1275,17 @@ class TestAlterBackupRestore(BaseTestBackupInFiles):
             are_tables_the_same(session, self.driver.scheme_client, "/Root/folder/table", "/Root/restored/table"),
             is_(True)
         )
+
+        # Previewing the old backup after a schema migration must preserve the new column and its data.
+        session.execute_scheme("ALTER TABLE `/Root/restored/table` ADD COLUMN note Utf8;")
+        session.transaction().execute('UPDATE `/Root/restored/table` SET note = "keep"u WHERE a = 5;', commit_tx=True)
+        preview = self.execute_ydb_cli_command([
+            "tools", "restore", "--path", "/Root/restored", "--input", backup_files_dir, "--dry-run",
+        ], check_exit_code=False)
+        assert preview.exit_code != 0
+        assert "Columns differ" in preview.stderr and "note" in preview.stderr, preview.stderr
+        result, = session.transaction().execute("SELECT note FROM `/Root/restored/table` WHERE a = 5;", commit_tx=True)
+        assert [row.note for row in result.rows] == ["keep"]
 
 
 class BasePermissionsBackupRestore(BaseTestBackupInFiles):
@@ -2273,17 +2347,35 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
                     (1000, "Alice", 100), (1001, "Alice", 110), (1002, "Bob", 120);
             """)
             pool.execute_with_retries(f"""
+                PRAGMA TablePathPrefix = '{source}';
+                CREATE VIEW `{source}/order_details` WITH security_invoker = TRUE AS
+                SELECT id, customer, amount FROM orders;
+            """)
+            pool.execute_with_retries(f"""
                 CREATE VIEW `{source}/alice_orders` WITH security_invoker = TRUE AS
-                SELECT id, amount FROM `{source}/orders` WHERE customer = "Alice"u;
+                SELECT id, amount FROM `{source}/order_details` WHERE customer = "Alice"u;
             """)
 
             def read_alice_orders(path):
                 result, = pool.execute_with_retries(f"SELECT id, amount FROM `{path}/alice_orders` ORDER BY id;")
                 return [(row.id, row.amount) for row in result.rows]
 
+            # A selective backup missing an intermediate view cannot be restored.
+            partial = output_path(self.test_name, "partial")
+            self.execute_ydb_cli_command([
+                "tools", "dump", "--path", source, "--output", partial, "--exclude", "order_details$",
+            ])
+            assert sorted(os.listdir(partial)) == ["alice_orders", "orders"]
+            result = self.execute_ydb_cli_command([
+                "tools", "restore", "--path", destination, "--input", partial,
+            ], check_exit_code=False)
+            assert result.exit_code != 0
+            assert f"{destination}/order_details" in result.stderr, result.stderr
+            assert self.scheme_listdir("/Root") == ["workspace"]
+
             backup_dir = output_path(self.test_name, "backup_files_dir")
             self.execute_ydb_cli_command(["tools", "dump", "--path", source, "--output", backup_dir])
-            assert sorted(os.listdir(backup_dir)) == ["alice_orders", "orders"]
+            assert sorted(os.listdir(backup_dir)) == ["alice_orders", "order_details", "orders"]
 
             restore = [
                 "tools", "restore", "--path", "./restoration/point", "--input", backup_dir,
@@ -2327,6 +2419,15 @@ class TestRestoreReplaceOption(BaseTestBackupInFiles):
                 result = self.execute_ydb_cli_command(restore + ["--replace"] + flags, check_exit_code=False)
                 assert result.exit_code != 0
                 assert self.scheme_listdir("/Root/restoration") == []
+
+            # A directory reusing the table name must survive a failed replacement.
+            self.driver.scheme_client.make_directory(f"{destination}/orders/receipts")
+            result = self.execute_ydb_cli_command(restore + ["--replace"], check_exit_code=False)
+            assert result.exit_code != 0
+            assert "Type mismatch" in result.stderr and f"{destination}/orders" in result.stderr, result.stderr
+            assert self.scheme_listdir(destination) == ["orders"]
+            assert self.scheme_listdir(f"{destination}/orders") == ["receipts"]
+            self.execute_ydb_cli_command(["scheme", "rmdir", "--force", "--recursive", f"{destination}/orders"])
 
             self.execute_ydb_cli_command(restore + ["--replace"])
             assert are_tables_the_same(session, self.driver.scheme_client, f"{source}/orders", f"{destination}/orders")

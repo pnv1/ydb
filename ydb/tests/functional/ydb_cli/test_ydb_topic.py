@@ -81,6 +81,11 @@ class TestTopicArchive(BaseCliTestWithDatabase):
             "--partition", "0", "--offset", "4",
         ])
         assert json.loads(cli(read + ["--format", "json-array"]).stdout) == []
+        # The checkpoint should also be visible via the consumer's scheme path.
+        checkpoint = cli(["scheme", "describe", f"{topic}/{consumer}", "--partition-stats"]).stdout
+        assert f"Consumer {consumer}:" in checkpoint
+        assert "Read from: 0" in checkpoint.splitlines()
+        assert self.partition_stats(checkpoint)["Committed offset"] == "4"
 
         # A support engineer can still inspect the last message by offset without
         # affecting the exporter's checkpoint.
@@ -98,6 +103,8 @@ class TestTopicArchive(BaseCliTestWithDatabase):
 
         cli(["topic", "consumer", "drop", topic, "--consumer", consumer])
         assert not self.driver.topic_client.describe_topic(topic_path).consumers
+        removed = cli(["scheme", "describe", f"{topic}/{consumer}"], check_exit_code=False)
+        assert removed.exit_code != 0 and consumer in removed.stdout, removed
         cli(["topic", "drop", topic])
         assert topic not in {entry.name for entry in self.driver.scheme_client.list_directory(self.root_dir).children}
 
